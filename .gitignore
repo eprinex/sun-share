@@ -1,0 +1,17 @@
+node_modules
+dist
+.transfer-tmp
+release
+.env
+.env.*
+ios
+.DS_Store
+*.local
+*.apk
+*.aab
+*.exe
+*.blockmap
+android/.gradle
+android/app/build
+android/build
+android/captures

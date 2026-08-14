@@ -1,0 +1,96 @@
+{
+  "name": "sun-share",
+  "private": true,
+  "version": "1.2.0",
+  "description": "Sun-Share — aynı Wi‑Fi’de dosya, foto ve pano paylaşımı",
+  "author": "Sun-Share",
+  "type": "module",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "verify": "node scripts/verify-protocol.mjs",
+    "wifi": "npm run build && node server/index.mjs",
+    "wifi:serve": "node server/index.mjs",
+    "desktop": "npm run build && electron .",
+    "desktop:serve": "electron .",
+    "build:pc": "npm run build && electron-builder --win",
+    "build:android": "npm run build && npx cap sync android && node scripts/build-android.mjs",
+    "cap:sync": "npm run build && npx cap sync",
+    "cap:open": "npx cap open android"
+  },
+  "dependencies": {
+    "@capacitor-community/file-opener": "^7.0.1",
+    "@capacitor/android": "^7.2.0",
+    "@capacitor/core": "^7.2.0",
+    "@capacitor/filesystem": "^7.1.8",
+    "@zxing/browser": "^0.1.5",
+    "@zxing/library": "^0.21.3",
+    "pako": "^2.1.0",
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^7.2.0",
+    "@types/pako": "^2.0.3",
+    "@types/qrcode": "^1.5.5",
+    "electron": "^35.1.2",
+    "electron-builder": "^26.0.12",
+    "typescript": "~5.7.2",
+    "vite": "^6.0.7"
+  },
+  "build": {
+    "appId": "com.kodkopru.app",
+    "productName": "Sun-Share",
+    "copyright": "Sun-Share",
+    "directories": {
+      "output": "release/pc"
+    },
+    "files": [
+      "electron/**/*",
+      "package.json",
+      "!**/android{,/**}",
+      "!**/*.apk",
+      "!**/*.flat",
+      "!**/build/intermediates{,/**}"
+    ],
+    "extraResources": [
+      {
+        "from": "dist",
+        "to": "dist"
+      },
+      {
+        "from": "server",
+        "to": "server"
+      }
+    ],
+    "win": {
+      "executableName": "Sun-Share",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "SunShare-Setup-${version}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "shortcutName": "Sun-Share",
+      "uninstallDisplayName": "Sun-Share",
+      "deleteAppDataOnUninstall": false
+    },
+    "portable": {
+      "artifactName": "SunShare-Portable-${version}.${ext}"
+    }
+  }
+}
