@@ -1,98 +1,226 @@
 import "./style.css";
+import { buildShell } from "./drawer";
 import { ExplorerController } from "./explorer";
 import { SharedFoldersController } from "./sharedFolders";
 import { DevicesController } from "./devices";
+import { PanoController } from "./panoScreen";
+import { HistoryController } from "./historyScreen";
+import { SettingsController } from "./settingsScreen";
+import { LogsController } from "./logsScreen";
+import { startPresenceHeartbeat, getClientId } from "./presence";
+import { pushLog } from "./eventLog";
+import { applyTheme, loadSettings } from "./theme";
+import { getApiBase, setApiBase } from "./apiBase";
+import { fetchInfo } from "./shareApi";
+import { probeKnownHosts } from "./discovery";
+import { showToast } from "./toast";
+import { isElectron, nativeExtras, writeNativeClipboard } from "./native";
+import { listInbox, resolveInbox } from "./pasteApi";
+import { offersForMe } from "./pasteInbox";
 
-type Tab = "explorer" | "shared" | "devices";
+applyTheme(loadSettings().theme);
 
 const app = document.querySelector<HTMLDivElement>("#app");
 if (!app) throw new Error("#app bulunamadı");
 
-app.innerHTML = `
-  <div class="shell">
-    <header class="brand">
-      <div class="brand-mark" aria-hidden="true">
-        <span class="sun-core"></span>
-      </div>
-      <div>
-        <h1>Sun-Share</h1>
-        <p>Aynı Wi‑Fi’de paylaş · ağa veya cihaza gönder · istediğini çek</p>
-      </div>
-    </header>
-    <nav class="tabs" role="tablist">
-      <button type="button" class="tab active" data-tab="explorer">Gönder</button>
-      <button type="button" class="tab" data-tab="shared">Ortak</button>
-      <button type="button" class="tab" data-tab="devices">Cihazlar</button>
-    </nav>
-    <p class="status" id="status" aria-live="polite"></p>
-    <main id="panel"></main>
-  </div>
-`;
-
-const panel = app.querySelector<HTMLElement>("#panel")!;
-const statusEl = app.querySelector<HTMLElement>("#status")!;
-const tabs = Array.from(app.querySelectorAll<HTMLButtonElement>("[data-tab]"));
-
-let tab: Tab = "explorer";
-let explorer: ExplorerController | null = null;
+let pano: PanoController | null = null;
+let history: HistoryController | null = null;
 let shared: SharedFoldersController | null = null;
-let devices: DevicesController | null = null;
 let pendingCode: string | null = null;
 
-function setStatus(text: string): void {
-  statusEl.textContent = text;
-}
-
-function destroy(): void {
-  explorer?.destroy();
-  shared?.destroy();
-  devices?.destroy();
-  explorer = null;
-  shared = null;
-  devices = null;
-}
-
-function mount(): void {
-  destroy();
-  panel.innerHTML = "";
-
-  if (tab === "explorer") {
-    explorer = new ExplorerController(panel, {
-      onStatus: setStatus,
+const shell = buildShell(app, {
+  gonder(el) {
+    new ExplorerController(el, {
+      onStatus: (t) => shell.setStatus(t),
       onShared: (code) => {
         pendingCode = code;
-        selectTab("shared");
+        shell.navigate("ortak");
       },
     });
-    setStatus("Foto · pano · dosya → ağa veya cihaza gönder");
-    return;
+  },
+  ortak(el) {
+    shared = new SharedFoldersController(el, { onStatus: (t) => shell.setStatus(t) });
+  },
+  cihazlar(el) {
+    new DevicesController(el, {
+      onStatus: (t) => shell.setStatus(t),
+      onSendToDevice: () => shell.navigate("gonder"),
+    });
+  },
+  pano(el) {
+    pano = new PanoController(el, {
+      onStatus: (t) => shell.setStatus(t),
+      onShared: (code) => {
+        pendingCode = code;
+        shell.navigate("ortak");
+      },
+    });
+  },
+  gecmis(el) {
+    history = new HistoryController(el, {
+      onOpenShare: (code) => {
+        pendingCode = code;
+        shell.navigate("ortak");
+      },
+    });
+  },
+  ayarlar(el) {
+    new SettingsController(el);
+  },
+  kayitlar(el) {
+    new LogsController(el);
+  },
+});
+
+shell.onNavigate((id) => {
+  if (id === "ortak" && pendingCode && shared) {
+    shared.focusCode(pendingCode);
+    pendingCode = null;
   }
-  if (tab === "shared") {
-    shared = new SharedFoldersController(panel, { onStatus: setStatus });
-    if (pendingCode) {
-      shared.focusCode(pendingCode);
-      pendingCode = null;
+  if (id === "gecmis") history?.refresh();
+});
+
+startPresenceHeartbeat();
+pushLog("info", "Sun-Share açıldı");
+
+// ---- B1 + A3: bağlantı rozeti ve otomatik yeniden bağlanma ----
+let reconnecting = false;
+
+async function connTick(): Promise<void> {
+  const base = getApiBase() || "http://127.0.0.1:8787";
+  try {
+    const info = await fetchInfo(base);
+    shell.setConn({ state: "ok", text: info.deviceName || "PC bağlı" });
+    return;
+  } catch {
+    /* aşağıda yeniden dene */
+  }
+  if (reconnecting) return;
+  reconnecting = true;
+  shell.setConn({ state: "warn", text: "Bağlanıyor…" });
+  try {
+    const found = await probeKnownHosts();
+    if (found.length) {
+      setApiBase(found[0]!.baseUrl);
+      shell.setConn({ state: "ok", text: found[0]!.deviceName });
+      pushLog("ok", `Yeniden bağlandı: ${found[0]!.baseUrl}`);
     } else {
-      setStatus("Ağdaki tüm paylaşımlar");
+      shell.setConn({ state: "err", text: "PC bağlı değil" });
     }
-    return;
+  } finally {
+    reconnecting = false;
   }
-  devices = new DevicesController(panel, {
-    onStatus: setStatus,
-    onSendToDevice: () => selectTab("explorer"),
-  });
 }
 
-function selectTab(next: Tab): void {
-  tab = next;
-  for (const btn of tabs) {
-    btn.classList.toggle("active", btn.dataset.tab === tab);
+void connTick();
+window.setInterval(() => void connTick(), 8000);
+
+// ---- K3: pano takibi (Electron) ----
+let lastClip = "";
+window.setInterval(() => {
+  if (!isElectron() || !loadSettings().watchClipboard) return;
+  void navigator.clipboard
+    ?.readText()
+    .then((text) => {
+      const trimmed = (text || "").trim();
+      if (!trimmed || trimmed === lastClip) return;
+      lastClip = trimmed;
+      showToast("Panoda yeni içerik var", {
+        label: "Gönder",
+        onClick: () => {
+          shell.navigate("pano");
+          pano?.setNote(trimmed);
+        },
+      });
+    })
+    .catch(() => undefined);
+}, 4000);
+
+// ---- A2: Android paylaş menüsünden gelen metin ----
+function handleInbound(): void {
+  const inbound = (window as unknown as { sunshareInboundText?: string }).sunshareInboundText;
+  if (!inbound) return;
+  shell.navigate("pano");
+  window.setTimeout(() => pano?.setNote(inbound), 300);
+  pushLog("info", "Paylaş menüsünden metin alındı");
+  (window as unknown as { sunshareInboundText?: string }).sunshareInboundText = undefined;
+}
+
+handleInbound();
+window.addEventListener("sunshare-inbound", handleInbound);
+
+// ---- Doğrudan yapıştırma: karşı cihaz kabul ederse panoya yaz + yapıştır ----
+const seenOffers = new Set<string>();
+let pasteDialogOpen = false;
+
+function showPasteOffer(base: string, offer: {
+  id: string;
+  text: string;
+  fromName: string;
+}): void {
+  if (pasteDialogOpen) return;
+  pasteDialogOpen = true;
+  const overlay = document.createElement("div");
+  overlay.className = "sheet-overlay";
+  overlay.innerHTML = `
+    <div class="sheet" role="dialog">
+      <div class="sheet-head"><strong>Yapıştırma isteği</strong></div>
+      <p class="lede tight"><strong>${escapeHtml(offer.fromName)}</strong> metin gönderdi. Kabul edersen bu cihazın panosuna yapışır.</p>
+      <pre class="preview-text"></pre>
+      <div class="btn-row">
+        <button type="button" class="btn ghost" id="paste-no">Reddet</button>
+        <button type="button" class="btn primary" id="paste-yes">Kabul et ve yapıştır</button>
+      </div>
+    </div>
+  `;
+  overlay.querySelector("pre")!.textContent = offer.text;
+  document.body.appendChild(overlay);
+  const finish = async (action: "accept" | "reject") => {
+    overlay.remove();
+    pasteDialogOpen = false;
+    const item = await resolveInbox(base, offer.id, action);
+    if (action !== "accept" || !item) return;
+    const extra = nativeExtras();
+    if (extra.pasteText) {
+      const result = await extra.pasteText(item.text);
+      showToast(result.method === "clipboard"
+        ? "Panoya kopyalandı — Ctrl+V ile yapıştır"
+        : "Metin yapıştırıldı");
+    } else {
+      const ok = await writeNativeClipboard(item.text);
+      showToast(ok ? "Panoya yapıştırıldı" : "Pano yazılamadı");
+    }
+    pushLog("ok", `Yapıştırma kabul: ${offer.fromName}`);
+  };
+  overlay.querySelector("#paste-yes")!.addEventListener("click", () => void finish("accept"));
+  overlay.querySelector("#paste-no")!.addEventListener("click", () => void finish("reject"));
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+async function pollInbox(): Promise<void> {
+  const base = getApiBase() || (isElectron() ? "http://127.0.0.1:8787" : "");
+  if (!base) return;
+  try {
+    const { items, hostId } = await listInbox(base);
+    const myId = isElectron() ? hostId || getClientId() : getClientId();
+    const mine = offersForMe(items, myId, hostId);
+    for (const offer of mine) {
+      if (seenOffers.has(offer.id)) continue;
+      seenOffers.add(offer.id);
+      showPasteOffer(base, offer);
+      break;
+    }
+  } catch {
+    /* sessiz */
   }
-  mount();
 }
 
-for (const btn of tabs) {
-  btn.addEventListener("click", () => selectTab(btn.dataset.tab as Tab));
-}
-
-selectTab("explorer");
+window.setInterval(() => void pollInbox(), 2000);
+void pollInbox();

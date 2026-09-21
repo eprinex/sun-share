@@ -5,11 +5,16 @@ const config: CapacitorConfig = {
   appName: "Sun-Share",
   webDir: "dist",
   server: {
-    androidScheme: "https",
+    androidScheme: "http",
     cleartext: true,
   },
   android: {
     allowMixedContent: true,
+  },
+  plugins: {
+    CapacitorHttp: {
+      enabled: true,
+    },
   },
 };
 

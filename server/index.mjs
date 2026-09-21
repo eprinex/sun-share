@@ -1,11 +1,15 @@
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import dgram from "node:dgram";
 import { createReadStream, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, stat } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import { createShareStore } from "./shares.mjs";
+import { crc32, writeZip } from "./zipstore.mjs";
+
+const APP_VERSION = "1.3.7";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(process.env.KODKOPRU_ROOT || path.join(__dirname, ".."));
@@ -74,6 +78,89 @@ const store = createShareStore(TMP, TTL_MS);
 await store.loadExisting();
 setInterval(() => void store.cleanupExpired(), 60_000).unref();
 
+// ---- App settings (PIN) ----
+const SETTINGS_FILE = path.join(TMP, "settings.json");
+
+function loadServerSettings() {
+  try {
+    if (existsSync(SETTINGS_FILE)) {
+      const raw = JSON.parse(readFileSync(SETTINGS_FILE, "utf8"));
+      return { pin: String(raw.pin || "").slice(0, 12) };
+    }
+  } catch {
+    /* ignore */
+  }
+  return { pin: "" };
+}
+
+let serverSettings = loadServerSettings();
+
+function saveServerSettings() {
+  try {
+    writeFileSync(SETTINGS_FILE, JSON.stringify(serverSettings), "utf8");
+  } catch {
+    /* ignore */
+  }
+}
+
+function pinOk(req) {
+  if (!serverSettings.pin) return true;
+  return String(req.headers["x-pin"] || "") === serverSettings.pin;
+}
+
+// ---- Inbox: doğrudan yapıştırma teklifleri ----
+/** @type {Map<string, { id: string, toDeviceId: string, text: string, fromName: string, fromId: string, created: number }>} */
+const inbox = new Map();
+const INBOX_TTL_MS = 5 * 60 * 1000;
+
+function pruneInbox() {
+  const now = Date.now();
+  for (const [id, item] of inbox) {
+    if (now - item.created > INBOX_TTL_MS) inbox.delete(id);
+  }
+}
+
+function inboxList() {
+  pruneInbox();
+  return [...inbox.values()].sort((a, b) => b.created - a.created);
+}
+
+// ---- LAN beacon (UDP broadcast so other Sun-Share cihazları bizi görsün) ----
+function startBeacon() {
+  try {
+    const sock = dgram.createSocket({ type: "udp4", reuseAddr: true });
+    sock.on("error", () => undefined);
+    sock.bind(() => {
+      try {
+        sock.setBroadcast(true);
+      } catch {
+        /* ignore */
+      }
+    });
+    const tick = () => {
+      try {
+        const msg = Buffer.from(
+          JSON.stringify({
+            app: "sunshare",
+            deviceId: DEVICE_ID,
+            deviceName: DEVICE_NAME,
+            port: PORT,
+            ips: lanIPs(),
+            version: APP_VERSION,
+          }),
+        );
+        sock.send(msg, 8788, "255.255.255.255", () => undefined);
+      } catch {
+        /* ignore */
+      }
+    };
+    tick();
+    setInterval(tick, 5000).unref();
+  } catch {
+    /* beacon opsiyonel */
+  }
+}
+
 function lanIPs() {
   const out = [];
   const ifaces = os.networkInterfaces();
@@ -85,16 +172,20 @@ function lanIPs() {
   return out;
 }
 
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers":
+    "Content-Type, X-File-Name, X-File-Type, X-File-Size, X-Relative-Path, X-Share-Title, X-Offset, X-Append, X-PIN",
+  "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS",
+};
+
 function sendJson(res, status, data) {
   const body = JSON.stringify(data);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": Buffer.byteLength(body),
     "Cache-Control": "no-store",
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Headers":
-      "Content-Type, X-File-Name, X-File-Type, X-File-Size, X-Relative-Path, X-Share-Title",
-    "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS",
+    ...CORS_HEADERS,
   });
   res.end(body);
 }
@@ -158,12 +249,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://${host}`);
 
   if (method === "OPTIONS") {
-    res.writeHead(204, {
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Headers":
-        "Content-Type, X-File-Name, X-File-Type, X-File-Size, X-Relative-Path, X-Share-Title",
-      "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS",
-    });
+    res.writeHead(204, CORS_HEADERS);
     res.end();
     return;
   }
@@ -172,6 +258,7 @@ const server = http.createServer(async (req, res) => {
     if (method === "GET" && url.pathname === "/api/info") {
       sendJson(res, 200, {
         name: "Sun-Share",
+        version: APP_VERSION,
         deviceId: DEVICE_ID,
         deviceName: DEVICE_NAME,
         port: PORT,
@@ -180,7 +267,34 @@ const server = http.createServer(async (req, res) => {
         maxBytes: MAX_BYTES,
         shareTtlSec: TTL_MS / 1000,
         activeShares: store.list().length,
+        pinRequired: Boolean(serverSettings.pin),
       });
+      return;
+    }
+
+    if (method === "GET" && url.pathname === "/api/settings") {
+      sendJson(res, 200, {
+        version: APP_VERSION,
+        pinRequired: Boolean(serverSettings.pin),
+      });
+      return;
+    }
+
+    if (method === "POST" && url.pathname === "/api/settings") {
+      const raw = await readBody(req);
+      let body = {};
+      try {
+        body = JSON.parse(raw.toString("utf8") || "{}");
+      } catch {
+        body = {};
+      }
+      if (serverSettings.pin && String(body.currentPin || "") !== serverSettings.pin) {
+        sendJson(res, 401, { error: "Mevcut PIN yanlış" });
+        return;
+      }
+      serverSettings = { pin: String(body.pin || "").slice(0, 12) };
+      saveServerSettings();
+      sendJson(res, 200, { ok: true, pinRequired: Boolean(serverSettings.pin) });
       return;
     }
 
@@ -212,6 +326,63 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (method === "GET" && url.pathname === "/api/inbox") {
+      sendJson(res, 200, { items: inboxList(), hostId: DEVICE_ID });
+      return;
+    }
+
+    if (method === "POST" && url.pathname === "/api/inbox") {
+      if (!pinOk(req)) {
+        sendJson(res, 401, { error: "PIN gerekli" });
+        return;
+      }
+      const raw = await readBody(req);
+      let body = {};
+      try {
+        body = JSON.parse(raw.toString("utf8") || "{}");
+      } catch {
+        body = {};
+      }
+      const text = String(body.text || "").trim().slice(0, 20000);
+      if (!text) {
+        sendJson(res, 400, { error: "Boş metin" });
+        return;
+      }
+      const id = randomBytes(6).toString("hex");
+      const item = {
+        id,
+        toDeviceId: String(body.toDeviceId || "host").slice(0, 64),
+        text,
+        fromName: String(body.fromName || "Cihaz").slice(0, 80),
+        fromId: String(body.fromId || "").slice(0, 64),
+        created: Date.now(),
+      };
+      inbox.set(id, item);
+      sendJson(res, 201, { id, item });
+      return;
+    }
+
+    const inboxMatch = url.pathname.match(/^\/api\/inbox\/([^/]+)$/);
+    if (inboxMatch && method === "POST") {
+      pruneInbox();
+      const id = decodeURIComponent(inboxMatch[1] || "");
+      const item = inbox.get(id);
+      if (!item) {
+        sendJson(res, 404, { error: "Teklif yok veya süresi doldu" });
+        return;
+      }
+      const raw = await readBody(req);
+      let body = {};
+      try {
+        body = JSON.parse(raw.toString("utf8") || "{}");
+      } catch {
+        body = {};
+      }
+      inbox.delete(id);
+      sendJson(res, 200, { ok: true, action: body.action || "reject", item });
+      return;
+    }
+
     // ---- Shares API ----
     if (method === "GET" && url.pathname === "/api/shares") {
       sendJson(res, 200, {
@@ -227,15 +398,24 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === "POST" && url.pathname === "/api/shares") {
+      if (!pinOk(req)) {
+        sendJson(res, 401, { error: "PIN gerekli" });
+        return;
+      }
       const raw = await readBody(req);
       let title = "Paylaşım";
+      let ttl = TTL_MS;
       try {
         const parsed = JSON.parse(raw.toString("utf8") || "{}");
         if (parsed.title) title = String(parsed.title);
+        if (parsed.ttlSec !== undefined) {
+          const sec = Number(parsed.ttlSec);
+          ttl = sec > 0 ? Math.min(sec, 30 * 24 * 3600) * 1000 : 0;
+        }
       } catch {
         /* empty body ok */
       }
-      const share = await store.createShare(title);
+      const share = await store.createShare(title, ttl);
       sendJson(res, 201, {
         ...store.publicShare(share),
         urls: lanIPs().map((ip) => `http://${ip}:${PORT}`),
@@ -244,7 +424,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     const shareMatch = url.pathname.match(
-      /^\/api\/shares\/([^/]+)(?:\/(files|tree|file|finalize))?$/,
+      /^\/api\/shares\/([^/]+)(?:\/(files|tree|file|finalize|zip))?$/,
     );
     if (shareMatch) {
       const share = store.get(decodeURIComponent(shareMatch[1] || ""));
@@ -269,6 +449,10 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (method === "PUT" && action === "files") {
+        if (!pinOk(req)) {
+          sendJson(res, 401, { error: "PIN gerekli" });
+          return;
+        }
         const rel =
           req.headers["x-relative-path"] || url.searchParams.get("path");
         if (!rel) {
@@ -283,14 +467,73 @@ const server = http.createServer(async (req, res) => {
         const mime = String(
           req.headers["x-file-type"] || "application/octet-stream",
         );
-        const saved = await store.addFile(share, String(rel), req, mime);
-        sendJson(res, 200, saved);
+        const offset =
+          Number(url.searchParams.get("offset") || req.headers["x-offset"] || 0) ||
+          0;
+        const append =
+          url.searchParams.get("append") === "1" ||
+          String(req.headers["x-append"] || "") === "1" ||
+          offset > 0;
+        try {
+          const saved = await store.addFile(share, String(rel), req, mime, {
+            append,
+            offset,
+            size,
+            maxBytes: MAX_BYTES,
+          });
+          sendJson(res, 200, saved);
+        } catch (err) {
+          if (err && err.statusCode === 413) {
+            sendJson(res, 413, { error: "Dosya çok büyük" });
+            return;
+          }
+          throw err;
+        }
         return;
       }
 
       if (method === "POST" && action === "finalize") {
+        if (!pinOk(req)) {
+          sendJson(res, 401, { error: "PIN gerekli" });
+          return;
+        }
         await store.finalize(share);
         sendJson(res, 200, store.publicShare(share));
+        return;
+      }
+
+      if (method === "GET" && action === "zip") {
+        const pathsParam = url.searchParams.get("paths");
+        const wanted = pathsParam
+          ? new Set(pathsParam.split("\n").filter(Boolean))
+          : null;
+        const entries = [];
+        for (const [rel, meta] of share.files) {
+          if (wanted && !wanted.has(rel)) continue;
+          try {
+            const { full } = store.openFile(share, rel);
+            const buf = readFileSync(full);
+            entries.push({
+              name: rel,
+              size: meta.size,
+              crc: crc32(buf),
+              open: () => createReadStream(full),
+            });
+          } catch {
+            /* skip */
+          }
+        }
+        if (!entries.length) {
+          sendJson(res, 404, { error: "Dosya yok" });
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": "application/zip",
+          "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(share.code)}.zip`,
+          "Cache-Control": "no-store",
+          "Access-Control-Allow-Origin": "*",
+        });
+        await writeZip(res, entries);
         return;
       }
 
@@ -320,6 +563,10 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (method === "DELETE" && !action) {
+        if (!pinOk(req)) {
+          sendJson(res, 401, { error: "PIN gerekli" });
+          return;
+        }
         await store.removeShare(share);
         sendJson(res, 200, { ok: true });
         return;
@@ -425,4 +672,5 @@ server.listen(PORT, "0.0.0.0", () => {
   console.log(`Yerel:  http://127.0.0.1:${PORT}`);
   for (const ip of ips) console.log(`Ağ:    http://${ip}:${PORT}`);
   console.log("Gezgin → seç → Paylaş → toka kodu / Paylaşılan Klasörler\n");
+  startBeacon();
 });

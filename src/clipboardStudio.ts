@@ -8,7 +8,14 @@ export type ClipboardResult = {
 };
 
 export async function readClipboardContent(): Promise<ClipboardResult | null> {
-  // Prefer ClipboardItem API (text + image)
+  try {
+    const { readNativeClipboard } = await import("./native");
+    const nativeText = (await readNativeClipboard()).trim();
+    if (nativeText) return { kind: "text", text: nativeText };
+  } catch {
+    /* native yoksa web API */
+  }
+
   try {
     if (navigator.clipboard && "read" in navigator.clipboard) {
       const items = await navigator.clipboard.read();

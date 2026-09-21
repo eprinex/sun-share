@@ -150,10 +150,34 @@ export function createShareStore(tmpRoot, ttlMs) {
     );
   }
 
-  async function addFile(share, relativePath, req, mime) {
+  async function addFile(share, relativePath, req, mime, opts = {}) {
+    const append = Boolean(opts.append);
+    const offset = Number(opts.offset) || 0;
+    const incoming = Number(opts.size) || 0;
+    const maxBytes = Number(opts.maxBytes) || 0;
     const { full, normalized } = safeJoin(share.rootDir, relativePath);
     await mkdir(path.dirname(full), { recursive: true });
-    await pipeline(req, createWriteStream(full));
+
+    let existing = 0;
+    try {
+      existing = (await stat(full)).size;
+    } catch {
+      existing = 0;
+    }
+
+    const writeAt = append || offset > 0 ? offset || existing : 0;
+    const projected = Math.max(existing, writeAt + incoming);
+    if (maxBytes && incoming && projected > maxBytes) {
+      const err = new Error("Dosya çok büyük");
+      err.statusCode = 413;
+      throw err;
+    }
+
+    const flags = writeAt > 0 ? "r+" : "w";
+    if (flags === "r+" && existing === 0) {
+      await writeFile(full, "");
+    }
+    await pipeline(req, createWriteStream(full, { flags, start: writeAt }));
     const st = await stat(full);
     share.files.set(normalized, {
       size: st.size,

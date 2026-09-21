@@ -1,3 +1,13 @@
+import { getApiBase } from "./apiBase";
+import { describeFetchFail } from "./netError";
+import {
+  SHARE_PORT,
+  dhcpFastOctets,
+  isLanClientLocation,
+  probeTimeouts,
+  seedProbeUrls,
+} from "./scanPlan";
+
 export type LanDevice = {
   deviceId: string;
   deviceName: string;
@@ -10,9 +20,9 @@ export type LanDevice = {
 
 const DEVICES_KEY = "kodkopru.devices";
 const MANUAL_KEY = "sunshare.manualHosts";
-const PORT = 8787;
+const PORT = SHARE_PORT;
 
-function saveDevices(devices: LanDevice[]): void {
+export function saveDevices(devices: LanDevice[]): void {
   localStorage.setItem(DEVICES_KEY, JSON.stringify(devices));
 }
 
@@ -44,17 +54,22 @@ export function rememberManualHost(baseUrl: string): void {
   localStorage.setItem(MANUAL_KEY, JSON.stringify(list.slice(0, 12)));
 }
 
-export async function probeDevice(
+function timeouts() {
+  return probeTimeouts(isLanClientLocation(window.location.port));
+}
+
+export async function probeDeviceResult(
   baseUrl: string,
   timeoutMs = 700,
-): Promise<LanDevice | null> {
+): Promise<{ device: LanDevice | null; error: string | null }> {
+  const url = `${baseUrl.replace(/\/$/, "")}/api/info`;
   const ctrl = new AbortController();
   const t = window.setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(`${baseUrl.replace(/\/$/, "")}/api/info`, {
-      signal: ctrl.signal,
-    });
-    if (!res.ok) return null;
+    const res = await fetch(url, { signal: ctrl.signal });
+    if (!res.ok) {
+      return { device: null, error: describeFetchFail(baseUrl, null, res.status) };
+    }
     const info = (await res.json()) as {
       deviceId?: string;
       deviceName?: string;
@@ -68,19 +83,30 @@ export async function probeDevice(
       (info.urls || []).find((u) => !/127\.0\.0\.1|localhost/i.test(u)) ||
       baseUrl.replace(/\/$/, "");
     return {
-      deviceId: info.deviceId || preferred,
-      deviceName: info.deviceName || info.name || "Cihaz",
-      baseUrl: preferred,
-      port: info.port || PORT,
-      ips: info.ips || [],
-      activeShares: info.activeShares || 0,
-      lastSeen: Date.now(),
+      device: {
+        deviceId: info.deviceId || preferred,
+        deviceName: info.deviceName || info.name || "Cihaz",
+        baseUrl: preferred,
+        port: info.port || PORT,
+        ips: info.ips || [],
+        activeShares: info.activeShares || 0,
+        lastSeen: Date.now(),
+      },
+      error: null,
     };
-  } catch {
-    return null;
+  } catch (err) {
+    return { device: null, error: describeFetchFail(baseUrl, err) };
   } finally {
     clearTimeout(t);
   }
+}
+
+export async function probeDevice(
+  baseUrl: string,
+  timeoutMs = 700,
+): Promise<LanDevice | null> {
+  const { device } = await probeDeviceResult(baseUrl, timeoutMs);
+  return device;
 }
 
 export async function guessLocalIpv4(): Promise<string[]> {
@@ -100,7 +126,7 @@ export async function guessLocalIpv4(): Promise<string[]> {
         if (m?.[1] && !m[1].startsWith("127.")) ips.add(m[1]);
       };
       void pc.createOffer().then((offer) => pc.setLocalDescription(offer));
-      window.setTimeout(() => resolve(), 700);
+      window.setTimeout(() => resolve(), 900);
     });
     pc.close();
   } catch {
@@ -128,6 +154,11 @@ async function scanTargets(
     while (idx < targets.length) {
       const my = idx++;
       const base = targets[my]!;
+      if (found.size && [...found.values()].some((d) => d.baseUrl === base)) {
+        done += 1;
+        onProgress?.(doneOffset + done, totalAll || targets.length, found.size);
+        continue;
+      }
       const d = await probeDevice(base, timeoutMs);
       if (d) found.set(d.deviceId, d);
       done += 1;
@@ -142,6 +173,25 @@ async function scanTargets(
   return done;
 }
 
+export function knownSeedUrls(): string[] {
+  return seedProbeUrls({
+    apiBase: getApiBase(),
+    manual: loadManualHosts(),
+    cached: loadCachedDevices().map((d) => d.baseUrl),
+  });
+}
+
+/** Probe saved PC / cache / localhost only — fast path for phone. */
+export async function probeKnownHosts(): Promise<LanDevice[]> {
+  const found = new Map<string, LanDevice>();
+  const t = timeouts().seed;
+  for (const url of knownSeedUrls()) {
+    const d = await probeDevice(url, t);
+    if (d) found.set(d.deviceId, d);
+  }
+  return [...found.values()];
+}
+
 /**
  * Fast then full LAN discovery for Sun-Share hosts on :8787.
  */
@@ -149,20 +199,14 @@ export async function discoverDevices(
   onProgress?: (done: number, total: number, found: number) => void,
 ): Promise<LanDevice[]> {
   const found = new Map<string, LanDevice>();
+  const t = timeouts();
 
-  const seeds = [
-    `http://127.0.0.1:${PORT}`,
-    `http://localhost:${PORT}`,
-    ...loadManualHosts(),
-    ...loadCachedDevices().map((d) => d.baseUrl),
-  ];
-  for (const url of [...new Set(seeds)]) {
-    const d = await probeDevice(url, 600);
+  for (const url of knownSeedUrls()) {
+    const d = await probeDevice(url, t.seed);
     if (d) {
       found.set(d.deviceId, d);
-      // Also register alternate IPs from info
       for (const ip of d.ips) {
-        const alt = await probeDevice(`http://${ip}:${PORT}`, 400);
+        const alt = await probeDevice(`http://${ip}:${PORT}`, t.seed);
         if (alt) found.set(alt.deviceId, alt);
       }
     }
@@ -170,24 +214,27 @@ export async function discoverDevices(
   onProgress?.(1, 10, found.size);
 
   const localIps = await guessLocalIpv4();
+  const fromFound = [...found.values()].flatMap((d) => d.ips);
   const ranges = localIps.length
     ? localIps
-    : ["192.168.1.1", "192.168.0.1", "192.168.1.100", "10.0.0.1"];
+    : fromFound.length
+      ? fromFound
+      : ["192.168.1.1", "192.168.0.1", "192.168.1.100", "10.0.0.1"];
 
   const prefixes = new Set<string>();
   for (const ip of ranges) {
     const parts = ip.split(".");
     if (parts.length === 4) prefixes.add(`${parts[0]}.${parts[1]}.${parts[2]}`);
   }
+  for (const url of knownSeedUrls()) {
+    const m = /https?:\/\/(\d+\.\d+\.\d+)\.\d+/.exec(url);
+    if (m?.[1]) prefixes.add(m[1]);
+  }
 
-  // Pass 1: common gateway/phone/DHCP range
-  const fastOctets = [
-    ...Array.from({ length: 40 }, (_, i) => i + 1),
-    50, 60, 70, 80, 90, 100, 101, 102, 110, 120, 150, 200, 254,
-  ];
+  const fastOctets = dhcpFastOctets();
   const fastTargets: string[] = [];
   for (const prefix of prefixes) {
-    fastTargets.push(...hostsForPrefix(prefix, [...new Set(fastOctets)]));
+    fastTargets.push(...hostsForPrefix(prefix, fastOctets));
   }
 
   const fullTargets: string[] = [];
@@ -198,14 +245,13 @@ export async function discoverDevices(
   }
 
   const totalAll = fastTargets.length + fullTargets.length;
-  await scanTargets(fastTargets, 280, 48, found, onProgress, 0, totalAll);
+  await scanTargets(fastTargets, t.fast, 32, found, onProgress, 0, totalAll);
 
-  // Pass 2: remainder
-  const remaining = fullTargets.filter((t) => !fastTargets.includes(t));
+  const remaining = fullTargets.filter((u) => !fastTargets.includes(u));
   await scanTargets(
     remaining,
-    220,
-    64,
+    t.full,
+    48,
     found,
     onProgress,
     fastTargets.length,

@@ -1,6 +1,10 @@
-import { getApiBase } from "./apiBase";
-import { discoverDevices, loadCachedDevices, type LanDevice } from "./discovery";
-import { fetchInfo } from "./shareApi";
+import { getApiBase, isHostedOnTransferServer } from "./apiBase";
+import {
+  loadCachedDevices,
+  probeKnownHosts,
+  type LanDevice,
+} from "./discovery";
+import { isLanClientLocation, pickNetworkHost } from "./scanPlan";
 
 export type ShareTarget =
   | { kind: "network" }
@@ -12,40 +16,35 @@ export async function resolveShareHost(target?: ShareTarget): Promise<string> {
     return target.device.baseUrl;
   }
 
-  try {
-    if (window.location.port === "8787") {
-      return `${window.location.protocol}//${window.location.hostname}:8787`;
-    }
-    await fetchInfo("");
-    const base = getApiBase();
-    if (base) return base;
-    if (window.location.port === "8787") {
-      return `${window.location.protocol}//${window.location.hostname}:8787`;
-    }
-  } catch {
-    /* continue */
+  const known = pickNetworkHost({
+    locationPort: window.location.port,
+    locationProtocol: window.location.protocol,
+    locationHostname: window.location.hostname,
+    apiBase: getApiBase(),
+    cached: loadCachedDevices().map((d) => d.baseUrl),
+  });
+  if (known) return known;
+
+  if (isHostedOnTransferServer()) {
+    return `${window.location.protocol}//${window.location.hostname}:8787`;
   }
 
-  const preferred = getApiBase();
-  if (preferred) return preferred;
+  const probed = await probeKnownHosts();
+  if (probed[0]) return probed[0].baseUrl;
 
-  const cached = loadCachedDevices();
-  if (cached[0]) return cached[0].baseUrl;
-
-  const found = await discoverDevices();
-  if (found[0]) return found[0].baseUrl;
+  if (isLanClientLocation(window.location.port)) {
+    throw new Error(
+      "PC bağlı değil. Cihazlar → PC ekranındaki IP’yi yaz → Ekle.",
+    );
+  }
 
   throw new Error(
-    "Ağda Sun-Share cihazı yok. PC uygulamasını açıp Cihazlar’dan tara.",
+    "Ağda Sun-Share yok. PC uygulamasını aç.",
   );
 }
 
 export async function listShareTargets(): Promise<LanDevice[]> {
-  const cached = loadCachedDevices();
-  if (cached.length) return cached;
-  try {
-    return await discoverDevices();
-  } catch {
-    return [];
-  }
+  const known = await probeKnownHosts();
+  if (known.length) return known;
+  return loadCachedDevices();
 }
